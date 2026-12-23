@@ -44,6 +44,14 @@ final class SchoolHTTP {
     }
     deinit { session.invalidateAndCancel() }
 
+    func hasCookies(forHost host: String) -> Bool {
+        let target = host.lowercased()
+        return (cookies.cookies ?? []).contains {
+            let domain = $0.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+            return domain == target || target.hasSuffix("." + domain)
+        }
+    }
+
     #if CAMPUS_TESTING
     func exportSchoolCookies() -> [[String:String]] {
         (cookies.cookies ?? []).map { ["name":$0.name,"value":$0.value,"domain":$0.domain,"path":$0.path] }

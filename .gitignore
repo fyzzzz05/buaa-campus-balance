@@ -1,10 +1,6 @@
-node_modules/
-.vercel/
-.env*
-!.env.example
-.vercel
-**/bin/
-**/obj/
-build/
-dist-electron/
 .DS_Store
+.env*
+.build/
+DerivedData/
+*.xcarchive
+*.dmg

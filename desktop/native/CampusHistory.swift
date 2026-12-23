@@ -4,12 +4,12 @@ import Foundation
 // page throws rather than silently presenting partial spending as complete.
 enum CampusHistoryError: Error { case invalid, incomplete }
 
-struct CampusDayValue: Equatable {
+struct CampusDayValue: Codable, Equatable, Hashable {
     let date: String
     let value: Double?
 }
 
-struct CampusRecord: Equatable {
+struct CampusRecord: Codable, Equatable, Hashable {
     let label: String
     let date: String
     let value: String
@@ -26,7 +26,7 @@ enum CardPurpose {
     }
 }
 
-struct CampusPurposeDay {
+struct CampusPurposeDay: Codable, Equatable {
     let date: String
     let categories: [String: Double]
 }

@@ -1,136 +1,269 @@
 import Foundation
 
-struct NativeDashboardSnapshot {
-    let card: [String: Any]
-    let net: [String: Any]
-    let lighting: [String: Any]
-    let air: [String: Any]
-    var data: [String: Any] { ["card":card, "net":net, "lighting":lighting, "air":air] }
-}
-
 actor NativeDashboard {
     private var client: NativeSchoolClient
     private var current: NativeSchoolSession
     private let autoLogin: Bool
-    init(client: NativeSchoolClient, current: NativeSchoolSession, autoLogin: Bool) {
-        self.client = client; self.current = current; self.autoLogin = autoLogin
+    private var renewalTask: Task<(NativeSchoolClient, NativeSchoolSession), Error>?
+    private let passwordProvider: @Sendable (String) throws -> String
+    private let clientFactory: @Sendable () -> NativeSchoolClient
+
+    init(
+        client: NativeSchoolClient,
+        current: NativeSchoolSession,
+        autoLogin: Bool,
+        passwordProvider: @escaping @Sendable (String) throws -> String = { try LocalCredentials.read(user: $0) },
+        clientFactory: @escaping @Sendable () -> NativeSchoolClient = { NativeSchoolClient() }
+    ) {
+        self.client = client
+        self.current = current
+        self.autoLogin = autoLogin
+        self.passwordProvider = passwordProvider
+        self.clientFactory = clientFactory
     }
 
-    private func encodeHistory(_ values: [CampusDayValue]) -> [[String: Any]] {
-        values.map { ["date":$0.date, "value":$0.value.map { $0 as Any } ?? NSNull()] }
-    }
-    private func encodeRecords(_ records: [CampusRecord]) -> [[String: Any]] {
-        records.map { ["label":$0.label, "date":$0.date, "value":$0.value] }
-    }
-    private func cardData(balanceOnly: Bool = false) async throws -> [String: Any] {
-        let (value, number) = try await client.cardBalanceAndNumber(current)
-        var data: [String: Any] = ["status":"ok", "value":value, "unit":"元", "note":"当前余额"]
-        if balanceOnly { return data }
-        do {
-            let history = try await client.cardHistory(user:number)
-            data["history"] = encodeHistory(history.history); data["records"] = encodeRecords(history.records)
-            data["purposeHistory"] = history.purposeHistory.map { ["date": $0.date, "categories": $0.categories] as [String: Any] }
-            data["historyNote"] = "校园卡消费 · 元"; data["historySource"] = "transactions"
-        } catch {
-            let diagnostic = CampusDiagnostics.report(error,stage:.cardHistory)
-            data["historyDiagnostic"] = diagnostic
-            if let fallback = try? CardFallback.capture(value:value,user:current.user) {
-                data["history"] = encodeHistory(fallback.history); data["records"] = encodeRecords(fallback.records)
-                data["historyNote"] = "余额减少估算 · " + (diagnostic["message"] as? String ?? "消费流水查询失败"); data["emptyNote"] = "暂无消费明细"
-            } else { data["historyNote"] = diagnostic["message"] }
+    // Coalesce concurrent re-authentication attempts across parallel card/net
+    // refreshes so Swift actor reentrancy never causes duplicate logins or races.
+    private func renewSession() async throws {
+        if let existing = renewalTask {
+            _ = try await existing.value
+            return
         }
-        return data
-    }
-    private func networkData(balanceOnly: Bool = false) async throws -> [String: Any] {
-        let quota = try await client.networkBalance(current)
-        var data: [String: Any] = ["status":"ok", "value":quota.free + quota.paid, "unit":"GB", "note":String(format:"本期已用 %.2f GB",quota.used)]
-        if balanceOnly { return data }
-        do {
-            let history = try await client.networkHistory()
-            data["history"] = encodeHistory(history.history); data["records"] = encodeRecords(history.records); data["historyNote"] = "按学校结算日 · GB"
-        } catch {
-            let diagnostic = CampusDiagnostics.report(error,stage:.networkHistory)
-            data["historyNote"] = diagnostic["message"]; data["historyDiagnostic"] = diagnostic
+        let user = current.user
+        let samePassword = current.networkDigest != nil
+        let provider = passwordProvider
+        let factory = clientFactory
+        let task = Task<(NativeSchoolClient, NativeSchoolSession), Error> {
+            let password: String
+            do {
+                password = try provider(user)
+            } catch {
+                throw CampusIssue(code: .keychain, stage: .autoLogin)
+            }
+            let nextClient = factory()
+            let renewed = try await nextClient.login(user: user, password: password, networkSamePassword: samePassword)
+            return (nextClient, renewed)
         }
-        return data
+        renewalTask = task
+        defer { renewalTask = nil }
+        let (nextClient, renewed) = try await task.value
+        self.client = nextClient
+        self.current = renewed
     }
-    private func electricityData() async -> [String: [String: Any]] {
-        let settings = LocalSettings.read(user: current.user)
-        let config = ElectricityConfig(lighting:settings.lighting, air:settings.air, historyOwner:settings.historyOwner)
-        async let historyRequest = capture { config.historyOwner.isEmpty ? [:] : try await Electricity.fetchHistory(config:config) }
-        async let lightingRequest = capture { config.lighting.isEmpty ? nil : try await Electricity.fetchMeter(id:config.lighting,kind:"lighting") }
-        async let airRequest = capture { config.air.isEmpty ? nil : try await Electricity.fetchMeter(id:config.air,kind:"air") }
-        let (loadedHistory, lighting, air) = await (historyRequest, lightingRequest, airRequest)
-        let history = (try? loadedHistory.get()) ?? [:]
-        let historyDiagnostic: [String:Any]?
-        if case .failure(let error) = loadedHistory { historyDiagnostic = CampusDiagnostics.report(error,stage:.electricityHistory) }
-        else { historyDiagnostic = nil }
-        var result: [String: [String: Any]] = [:]
-        for (kind, id, loaded) in [("lighting",config.lighting,lighting),("air",config.air,air)] {
-            guard !id.isEmpty else { result[kind] = ["status":"unavailable", "note":"请先设置宿舍电表"]; continue }
-            let live = try? loaded.get()
-            let liveDiagnostic: [String:Any]?
-            if case .failure(let error) = loaded { liveDiagnostic = CampusDiagnostics.report(error,stage:kind == "air" ? .airMeter : .lightingMeter) }
-            else { liveDiagnostic = nil }
-            if let value = live ?? history[kind] {
-                let old = history[kind]
-                var data: [String:Any] = ["status":"ok", "value":value.value, "unit":"元", "note":value.note,
-                    "history":encodeHistory(old?.history ?? []), "historyNote":old == nil ? "暂无历史数据" : "余额减少估算 · 元"]
-                if let diagnostic = liveDiagnostic {
-                    data["fallbackDiagnostic"] = diagnostic
-                }
-                if let diagnostic = live?.transportDiagnostic { data["transportDiagnostic"] = diagnostic }
-                if let diagnostic = historyDiagnostic { data["historyDiagnostic"] = diagnostic; data["historyNote"] = diagnostic["message"] }
-                result[kind] = data
+
+    private func fetchCard(balanceOnly: Bool, onBalance: (@Sendable (MetricState) -> Void)? = nil) async throws -> MetricState {
+        let activeClient = client
+        let activeSession = current
+        let (value, number) = try await activeClient.cardBalanceAndNumber(activeSession)
+        let now = Date()
+        var state = MetricState(
+            status: .ok,
+            value: value,
+            unit: "元",
+            note: "当前余额",
+            history: [],
+            records: [],
+            purposeHistory: [],
+            historyNote: nil,
+            historySource: nil,
+            updatedAt: now
+        )
+        if balanceOnly { return state }
+        onBalance?(state)
+        do {
+            let history = try await activeClient.cardHistory(user: number)
+            state.history = history.history
+            state.records = history.records
+            state.purposeHistory = history.purposeHistory
+            state.historyNote = "校园卡消费 · 元"
+            state.historySource = "transactions"
+        } catch {
+            if error is CancellationError { throw error }
+            let diagnostic = CampusDiagnostics.report(error, stage: .cardHistory)
+            if let fallback = try? CardFallback.capture(value: value, user: activeSession.user) {
+                state.history = fallback.history
+                state.records = fallback.records
+                state.historyNote = "余额减少估算 · " + (diagnostic["message"] as? String ?? "消费流水查询失败")
+                state.historySource = "fallback"
             } else {
-                let diagnostic = liveDiagnostic ?? CampusDiagnostics.describe(CampusIssue(code:.invalidResponse),stage:kind == "air" ? .airMeter : .lightingMeter)
-                result[kind] = ["status":"unavailable", "note":diagnostic["message"] ?? "电表查询失败", "diagnostic":diagnostic]
-                if let diagnostic = historyDiagnostic { result[kind]?["historyDiagnostic"] = diagnostic }
+                state.historyNote = diagnostic["message"] as? String
             }
         }
-        return result
+        return state
     }
+
+    private func fetchNetwork(balanceOnly: Bool, onBalance: (@Sendable (MetricState) -> Void)? = nil) async throws -> MetricState {
+        let activeClient = client
+        let activeSession = current
+        let quota = try await activeClient.networkBalance(activeSession)
+        let now = Date()
+        var state = MetricState(
+            status: .ok,
+            value: quota.free + quota.paid,
+            unit: "GB",
+            note: String(format: "本期已用 %.2f GB", quota.used),
+            history: [],
+            records: [],
+            purposeHistory: [],
+            historyNote: nil,
+            historySource: nil,
+            updatedAt: now
+        )
+        if balanceOnly { return state }
+        onBalance?(state)
+        do {
+            let history = try await activeClient.networkHistory()
+            state.history = history.history
+            state.records = history.records
+            state.historyNote = "按学校结算日 · GB"
+            state.historySource = "settlement"
+        } catch {
+            if error is CancellationError { throw error }
+            let diagnostic = CampusDiagnostics.report(error, stage: .networkHistory)
+            state.historyNote = diagnostic["message"] as? String
+        }
+        return state
+    }
+
+    func loadCard(balanceOnly: Bool = false, onBalance: (@Sendable (MetricState) -> Void)? = nil) async -> MetricState {
+        do {
+            return try await fetchCard(balanceOnly: balanceOnly, onBalance: onBalance)
+        } catch {
+            if error is CancellationError { return .loading(for: .card) }
+            guard CampusDiagnostics.issue(error).code == .loginRequired else {
+                let diagnostic = CampusDiagnostics.report(error, stage: .cardBalance)
+                return .unavailable(for: .card, note: diagnostic["message"] as? String ?? "查询失败")
+            }
+            guard autoLogin else {
+                let diagnostic = CampusDiagnostics.report(error, stage: .cardBalance)
+                return .unavailable(for: .card, note: diagnostic["message"] as? String ?? "请重新登录", status: .loginRequired)
+            }
+            do {
+                try await renewSession()
+            } catch {
+                let issue = CampusDiagnostics.issue(error)
+                let stage: CampusDiagnostics.Stage = issue.code == .keychain ? .autoLogin : .schoolLogin
+                let diagnostic = CampusDiagnostics.report(error, stage: stage)
+                return .unavailable(for: .card, note: diagnostic["message"] as? String ?? "请重新登录", status: .loginRequired)
+            }
+            do {
+                return try await fetchCard(balanceOnly: balanceOnly, onBalance: onBalance)
+            } catch {
+                let isLogin = CampusDiagnostics.issue(error).code == .loginRequired
+                let diagnostic = CampusDiagnostics.report(error, stage: .cardBalance)
+                return .unavailable(
+                    for: .card,
+                    note: diagnostic["message"] as? String ?? "查询失败",
+                    status: isLogin ? .loginRequired : .unavailable
+                )
+            }
+        }
+    }
+
+    func loadNet(balanceOnly: Bool = false, onBalance: (@Sendable (MetricState) -> Void)? = nil) async -> MetricState {
+        do {
+            return try await fetchNetwork(balanceOnly: balanceOnly, onBalance: onBalance)
+        } catch {
+            if error is CancellationError { return .loading(for: .net) }
+            let issue = CampusDiagnostics.issue(error)
+            if issue.code == .loginRequired && autoLogin {
+                do {
+                    try await renewSession()
+                    return try await fetchNetwork(balanceOnly: balanceOnly, onBalance: onBalance)
+                } catch {
+                    let retryIssue = CampusDiagnostics.issue(error)
+                    let diagnostic = CampusDiagnostics.report(error, stage: .networkBalance)
+                    return .unavailable(
+                        for: .net,
+                        note: diagnostic["message"] as? String ?? "查询失败",
+                        status: retryIssue.code == .loginRequired ? .loginRequired : .unavailable
+                    )
+                }
+            }
+            let diagnostic = CampusDiagnostics.report(error, stage: .networkBalance)
+            return .unavailable(
+                for: .net,
+                note: diagnostic["message"] as? String ?? "查询失败",
+                status: issue.code == .loginRequired ? .loginRequired : .unavailable
+            )
+        }
+    }
+
+    func loadElectricity(balanceOnly: Bool = false) async -> (lighting: MetricState, air: MetricState) {
+        let user = current.user
+        let settings = LocalSettings.read(user: user)
+        async let lightingRequest = capture {
+            settings.lighting.isEmpty ? nil : try await Electricity.fetchMeter(id: settings.lighting, kind: "lighting")
+        }
+        async let airRequest = capture {
+            settings.air.isEmpty ? nil : try await Electricity.fetchMeter(id: settings.air, kind: "air")
+        }
+        let (lightingLoaded, airLoaded) = await (lightingRequest, airRequest)
+
+        let now = Date()
+        func resolve(kind: MetricKind, key: String, id: String, loaded: Result<ElectricityReading?, Error>) -> MetricState {
+            guard !id.isEmpty else {
+                return .unavailable(for: kind, note: "请先设置宿舍电表")
+            }
+            switch loaded {
+            case .success(let live?):
+                // Always capture today's meter balance into the local ledger (even during
+                // background balanceOnly refreshes) so daily usage charts stay continuous.
+                let localResult = (try? ElectricityFallback.capture(
+                    kind: key,
+                    meterId: id,
+                    value: live.value,
+                    day: live.cutoffDay,
+                    user: user,
+                    now: now
+                )) ?? (balanceOnly ? nil : ElectricityFallback.read(kind: key, meterId: id, user: user, now: now))
+                let history = balanceOnly ? [] : (localResult?.history ?? [])
+                let hasValues = history.contains { $0.value != nil }
+                return MetricState(
+                    status: .ok,
+                    value: live.value,
+                    unit: "元",
+                    note: live.note,
+                    history: history,
+                    records: balanceOnly ? [] : (localResult?.records ?? []),
+                    purposeHistory: [],
+                    historyNote: hasValues ? "余额减少估算 · 元" : "本机已记录今日余额，次日起显示消耗趋势",
+                    historySource: hasValues ? "local" : nil,
+                    updatedAt: now
+                )
+            case .failure(let error):
+                let diagnostic = CampusDiagnostics.report(error, stage: key == "air" ? .airMeter : .lightingMeter)
+                return .unavailable(for: kind, note: diagnostic["message"] as? String ?? "电表查询失败")
+            case .success(nil):
+                let diagnostic = CampusDiagnostics.describe(CampusIssue(code: .invalidResponse), stage: key == "air" ? .airMeter : .lightingMeter)
+                return .unavailable(for: kind, note: diagnostic["message"] as? String ?? "电表查询失败")
+            }
+        }
+
+        let lighting = resolve(kind: .lighting, key: "lighting", id: settings.lighting, loaded: lightingLoaded)
+        let air = resolve(kind: .air, key: "air", id: settings.air, loaded: airLoaded)
+        return (lighting, air)
+    }
+
+    func loadAll(balanceOnly: Bool = false) async -> DashboardState {
+        async let power = loadElectricity(balanceOnly: balanceOnly)
+        async let card = loadCard(balanceOnly: balanceOnly)
+        async let net = loadNet(balanceOnly: balanceOnly)
+        let (cardState, netState, electricityState) = await (card, net, power)
+        return DashboardState(
+            card: cardState,
+            net: netState,
+            lighting: electricityState.lighting,
+            air: electricityState.air,
+            savedAt: Date()
+        )
+    }
+
+    func refresh(balanceOnly: Bool = false) async -> NativeDashboardSnapshot {
+        await loadAll(balanceOnly: balanceOnly).toSnapshot()
+    }
+
     private func capture<T>(_ operation: () async throws -> T) async -> Result<T, Error> {
         do { return .success(try await operation()) } catch { return .failure(error) }
-    }
-    private func cardWithReauthentication(balanceOnly: Bool) async -> [String: Any] {
-        do { return try await cardData(balanceOnly:balanceOnly) }
-        catch {
-            // A parsing or transport error must not trigger an unnecessary login.
-            guard CampusDiagnostics.issue(error).code == .loginRequired else {
-                return CampusDiagnostics.failure(error,stage:.cardBalance)
-            }
-            guard autoLogin else { return CampusDiagnostics.failure(error,stage:.cardBalance,status:"login_required") }
-            let password: String
-            do { password = try CampusKeychain.read(user:current.user) }
-            catch { return CampusDiagnostics.failure(CampusIssue(code:.keychain),stage:.autoLogin,status:"login_required") }
-            let newClient = NativeSchoolClient()
-            do {
-                let renewed = try await newClient.login(user:current.user,password:password,networkSamePassword:current.networkDigest != nil)
-                self.client = newClient; self.current = renewed
-            } catch { return CampusDiagnostics.failure(error,stage:.schoolLogin,status:"login_required") }
-            do { return try await cardData(balanceOnly:balanceOnly) }
-            catch { return CampusDiagnostics.failure(error,stage:.cardBalance,status:CampusDiagnostics.issue(error).code == .loginRequired ? "login_required" : "unavailable") }
-        }
-    }
-    private func networkWithDiagnostics(balanceOnly: Bool) async -> [String:Any] {
-        do { return try await networkData(balanceOnly:balanceOnly) }
-        catch { return CampusDiagnostics.failure(error,stage:.networkBalance,status:CampusDiagnostics.issue(error).code == .loginRequired ? "login_required" : "unavailable") }
-    }
-    func part(_ part: String) async -> [String: [String: Any]] {
-        switch part {
-        case "card": return ["card":await cardWithReauthentication(balanceOnly:false)]
-        case "net": return ["net":await networkWithDiagnostics(balanceOnly:false)]
-        case "electricity": return await electricityData()
-        default: return [:]
-        }
-    }
-    func refresh(balanceOnly: Bool = false) async -> NativeDashboardSnapshot {
-        async let power = electricityData()
-        let card = await cardWithReauthentication(balanceOnly:balanceOnly)
-        let net = await networkWithDiagnostics(balanceOnly:balanceOnly)
-        let electricity = await power
-        return NativeDashboardSnapshot(card:card, net:net,
-            lighting:electricity["lighting"] ?? ["status":"unavailable"], air:electricity["air"] ?? ["status":"unavailable"])
     }
 }

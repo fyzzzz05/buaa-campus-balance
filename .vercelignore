@@ -1,5 +1,0 @@
-.env*
-node_modules/
-tests/
-dev.js
-.git/

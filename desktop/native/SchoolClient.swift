@@ -29,25 +29,32 @@ final class NativeSchoolClient {
 
     private var pendingLogin: (form:SchoolLoginForm, source:URL)?
     private(set) var retryChallenge: [String:Any]?
+    private(set) var retryLoginChallenge: LoginChallenge?
 
-    func beginLogin() async throws -> [String:Any] {
+    func beginLoginChallenge() async throws -> LoginChallenge {
         let start=try makeURL("https://www.cc-pay.cn/login",query:[URLQueryItem(name:"channel",value:"BUAASSO")])
         let (data,response)=try await http.request(URLRequest(url:start))
         guard let url=response.url,let html=String(data:data,encoding:.utf8) else { throw CampusIssue(code:.invalidResponse) }
-        return try await prepareChallenge(html:html,url:url)
+        return try await prepareTypedChallenge(html:html,url:url)
     }
-    private func prepareChallenge(html:String,url:URL) async throws -> [String:Any] {
+    func beginLogin() async throws -> [String:Any] {
+        let challenge = try await beginLoginChallenge()
+        return ["challengeId":challenge.challengeId,"required":challenge.required,"image":challenge.imageDataURI ?? NSNull()]
+    }
+    private func prepareTypedChallenge(html:String,url:URL) async throws -> LoginChallenge {
         let form=try SchoolHTML.loginForm(html,at:url)
-        var result:[String:Any]=["challengeId":UUID().uuidString,"required":form.captchaId != nil,"image":NSNull()]
+        var imageData: Data? = nil
+        var imageURI: String? = nil
         if let id=form.captchaId {
             let imageURL=try makeURL("https://sso.buaa.edu.cn/captcha",query:[URLQueryItem(name:"captchaId",value:id),URLQueryItem(name:"t",value:String(Int(Date().timeIntervalSince1970*1000)))])
             let (data,response)=try await http.request(URLRequest(url:imageURL))
             let mime=response.mimeType?.lowercased() ?? ""
             guard ["image/png","image/jpeg","image/gif"].contains(mime), !data.isEmpty, data.count <= 512000 else { throw CampusIssue(code:.invalidResponse) }
-            result["image"]="data:\(mime);base64,"+data.base64EncodedString()
+            imageData=data
+            imageURI="data:\(mime);base64,"+data.base64EncodedString()
         }
         pendingLogin=(form,url)
-        return result
+        return LoginChallenge(challengeId:UUID().uuidString,required:form.captchaId != nil,imageData:imageData,imageDataURI:imageURI)
     }
 
     func login(user: String, password: String, networkSamePassword: Bool, captcha:String? = nil) async throws -> NativeSchoolSession {
@@ -55,7 +62,8 @@ final class NativeSchoolClient {
               !password.isEmpty, password.utf8.count <= 1024 else { throw NativeSchoolError.loginFailed }
         let log = Logger(subsystem:"edu.buaa.campusbalance",category:"performance")
         retryChallenge=nil
-        if pendingLogin == nil { _ = try await beginLogin() }
+        retryLoginChallenge=nil
+        if pendingLogin == nil { _ = try await beginLoginChallenge() }
         guard let prepared=pendingLogin else { throw CampusIssue(code:.loginChallengeExpired) }
         pendingLogin=nil
         let form=prepared.form,url=prepared.source
@@ -77,7 +85,10 @@ final class NativeSchoolClient {
         let (submission,submittedResponse) = try await http.request(login,allowLoginResponse:true)
         if submittedResponse.url?.host == "sso.buaa.edu.cn", submittedResponse.url?.path == "/login",
            let html=String(data:submission,encoding:.utf8), let issue=SchoolHTML.loginIssue(html,status:submittedResponse.statusCode) {
-            retryChallenge=try? await prepareChallenge(html:html,url:submittedResponse.url!)
+            if let next = try? await prepareTypedChallenge(html:html,url:submittedResponse.url!) {
+                retryLoginChallenge = next
+                retryChallenge = ["challengeId":next.challengeId,"required":next.required,"image":next.imageDataURI ?? NSNull()]
+            }
             throw issue
         }
         log.info("login submission ms=\(Int(Date().timeIntervalSince(submitStart)*1000), privacy: .public)")
@@ -138,18 +149,28 @@ final class NativeSchoolClient {
     func networkBalance(_ current: NativeSchoolSession) async throws -> NetworkQuota {
         guard let digest = current.networkDigest else { throw CampusIssue(code:.networkNotConfigured) }
         let home = try makeURL("https://zfw.buaa.edu.cn/home")
-        func read() async throws -> NetworkQuota {
+        func readHome() async throws -> NetworkQuota {
             let (data, response) = try await http.request(URLRequest(url: home))
             if response.url?.path == "/login" { throw CampusIssue(code:.loginRequired) }
             guard let html = String(data: data, encoding: .utf8) else { throw NativeSchoolError.invalidResponse }
             return try SchoolHTML.quota(html)
         }
-        do { return try await read() }
-        catch { if CampusDiagnostics.issue(error).code != .loginRequired { throw error } }
+        // Only try /home directly when we already hold a zfw session cookie;
+        // otherwise go straight to /site/sso to skip a guaranteed 302 round-trip.
+        if http.hasCookies(forHost: "zfw.buaa.edu.cn") {
+            do { return try await readHome() }
+            catch { if CampusDiagnostics.issue(error).code != .loginRequired { throw error } }
+        }
         let sso = Data("zh-CN:\(current.user):\(digest)".utf8).base64EncodedString()
         let url = try makeURL("https://zfw.buaa.edu.cn/site/sso", query: [URLQueryItem(name: "data", value: sso)])
-        _ = try await http.request(URLRequest(url: url))
-        do { return try await read() }
+        let (ssoData, ssoResponse) = try await http.request(URLRequest(url: url))
+        // /site/sso usually redirects straight to /home; parse it directly to save another round-trip.
+        if ssoResponse.url?.path != "/login",
+           let html = String(data: ssoData, encoding: .utf8),
+           let direct = try? SchoolHTML.quota(html) {
+            return direct
+        }
+        do { return try await readHome() }
         catch {
             if CampusDiagnostics.issue(error).code == .loginRequired { throw CampusDiagnostics.contextualize(error,url:url) }
             throw error
@@ -166,15 +187,57 @@ final class NativeSchoolClient {
 
     func networkHistory(days: [String] = NativeSchoolClient.recentDays(count: 14)) async throws -> CampusHistoryResult {
         guard let first = days.first, let last = days.last else { throw CampusHistoryError.invalid }
-        var result = NetworkHistoryAccumulator(days: days)
-        for page in 1...50 {
+        func fetchPage(_ page: Int) async throws -> (total: Int, rows: [(date: String, bytes: Double)]) {
             let url = try makeURL("https://zfw.buaa.edu.cn/log/detail", query: [
                 URLQueryItem(name: "DetailLogSearch[start_time]", value: first + " 00:00:00"),
-                URLQueryItem(name: "DetailLogSearch[end_time]", value: last + " 23:59:59"), URLQueryItem(name: "page", value: String(page))])
+                URLQueryItem(name: "DetailLogSearch[end_time]", value: last + " 23:59:59"),
+                URLQueryItem(name: "page", value: String(page))
+            ])
             let (data, response) = try await http.request(URLRequest(url: url))
             guard response.statusCode == 200, let html = String(data: data, encoding: .utf8) else { throw CampusHistoryError.invalid }
-            let parsed = try SchoolHTML.networkPage(html)
-            if try result.appendPage(total: parsed.total, rows: parsed.rows) { return result.result() }
+            return try SchoolHTML.networkPage(html)
+        }
+
+        var result = NetworkHistoryAccumulator(days: days)
+        let firstPage = try await fetchPage(1)
+        if try result.appendPage(total: firstPage.total, rows: firstPage.rows) {
+            return result.result()
+        }
+        guard !firstPage.rows.isEmpty else { throw CampusHistoryError.incomplete }
+
+        // Fetch remaining pages concurrently in bounded batches of 4 to cut latency by ~4x.
+        let pageSize = firstPage.rows.count
+        let estimatedPages = min(50, max(2, (firstPage.total + pageSize - 1) / pageSize))
+        var nextPage = 2
+        while nextPage <= estimatedPages {
+            try Task.checkCancellation()
+            let batchEnd = min(estimatedPages, nextPage + 3)
+            let batchRange = nextPage...batchEnd
+            let batchPages = try await withThrowingTaskGroup(of: (Int, (total: Int, rows: [(date: String, bytes: Double)])).self) { group in
+                for p in batchRange {
+                    group.addTask { (p, try await fetchPage(p)) }
+                }
+                var collected: [Int: (total: Int, rows: [(date: String, bytes: Double)])] = [:]
+                for try await (p, parsed) in group {
+                    collected[p] = parsed
+                }
+                return collected
+            }
+            for p in batchRange {
+                guard let parsed = batchPages[p] else { throw CampusHistoryError.incomplete }
+                if try result.appendPage(total: parsed.total, rows: parsed.rows) {
+                    return result.result()
+                }
+            }
+            nextPage = batchEnd + 1
+        }
+        // Fallback sequential fetch if page size shrank mid-pagination.
+        for page in nextPage...50 {
+            try Task.checkCancellation()
+            let parsed = try await fetchPage(page)
+            if try result.appendPage(total: parsed.total, rows: parsed.rows) {
+                return result.result()
+            }
         }
         throw CampusHistoryError.incomplete
     }

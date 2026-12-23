@@ -1,0 +1,23 @@
+name: CI
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+jobs:
+  verify:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run pure Swift tests
+        run: ./tests/run-native.sh
+      - name: Build and verify app bundle with widget
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(cat VERSION)"
+          APP="$RUNNER_TEMP/校园余额-v$VERSION.app"
+          DEVELOPER_DIR="$(xcode-select -p)" APP_VERSION="$VERSION" ./desktop/widget/build-with-widget.sh "$APP"
+          codesign --verify --deep --strict "$APP"
+          test -d "$APP/Contents/PlugIns/CampusBalanceWidget.appex/Contents/Resources/Metadata.appintents"
+          sh tests/run-update.sh "$APP"

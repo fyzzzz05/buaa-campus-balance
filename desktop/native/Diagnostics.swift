@@ -33,7 +33,7 @@ struct CampusIssue: Error {
             case .fieldMissing: return "学校页面缺少字段"
             case .meterValueInvalid: return "学校返回的电价或剩余电量无效"
             case .historyIncomplete: return "学校流水分页不完整"
-            case .keychain: return "无法读取自动登录密码，请检查钥匙串"
+            case .keychain: return "无法读取自动登录密码，请重新登录"
             case .unknown: return "查询失败，原因尚未识别"
             }
         }
@@ -50,7 +50,7 @@ struct CampusIssue: Error {
 
 enum CampusDiagnostics {
     enum Stage: String {
-        case schoolLogin, cardBalance, cardHistory, networkBalance, networkAuth, networkHistory, electricityMeter, lightingMeter, airMeter, electricityHistory, autoLogin
+        case schoolLogin, cardBalance, cardHistory, networkBalance, networkAuth, networkHistory, electricityMeter, lightingMeter, airMeter, autoLogin
         var endpoint: String? {
             switch self {
             case .schoolLogin: return "https://sso.buaa.edu.cn/login"
@@ -60,7 +60,6 @@ enum CampusDiagnostics {
             case .networkAuth: return "https://zfw.buaa.edu.cn/site/sso"
             case .networkHistory: return "https://zfw.buaa.edu.cn/log/detail"
             case .electricityMeter, .lightingMeter, .airMeter: return "https://shsd.buaa.edu.cn/PubBuaa"
-            case .electricityHistory: return "https://raw.githubusercontent.com"
             case .autoLogin: return nil
             }
         }

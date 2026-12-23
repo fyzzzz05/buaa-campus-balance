@@ -2,7 +2,7 @@ import Foundation
 import Network
 
 // The widget can read sanitized balances and request a refresh. Credentials
-// remain in the existing, unsandboxed refresh worker's Keychain access.
+// remain in the existing, unsandboxed refresh worker's local encrypted store.
 private final class WidgetRefresher {
     let queue: DispatchQueue
     let resources: URL
@@ -16,10 +16,19 @@ private final class WidgetRefresher {
         self.queue = queue; self.resources = resources; self.home = home
     }
 
+    private func canAutoRefresh() -> Bool {
+        let account = home.appendingPathComponent("Library/Application Support/CampusBalance/widget-account.json")
+        guard let data = try? Data(contentsOf: account),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              object["user"] is String else {
+            return false
+        }
+        return object["autoRefresh"] as? Bool != false
+    }
+
     func refresh() -> String {
         if process != nil { return "202 Accepted" }
-        let account = home.appendingPathComponent("Library/Application Support/CampusBalance/widget-account.json")
-        guard FileManager.default.fileExists(atPath: account.path) else { return "409 Conflict" }
+        guard canAutoRefresh() else { return "409 Conflict" }
         let worker = resources.appendingPathComponent("CampusWidgetRefresh")
         let helper = resources.appendingPathComponent("CampusWidgetSnapshot")
         guard FileManager.default.isExecutableFile(atPath: worker.path), FileManager.default.isExecutableFile(atPath: helper.path) else {
@@ -67,19 +76,23 @@ private final class WidgetRefresher {
             try input.fileHandleForWriting.close()
         } catch { /* The timeline also contains a deadline entry as a fallback. */ }
     }
+
     func snapshot(at path: URL) -> Data? {
         let saved = (try? Data(contentsOf: path)).flatMap { $0.count <= 4096 ? $0 : nil }
-        var snapshot = saved.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String:Any] }
-        let formatter = ISO8601DateFormatter(); formatter.formatOptions = [.withInternetDateTime,.withFractionalSeconds]
+        var snapshot = saved.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let formatter = ISO8601DateFormatter(); formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         if snapshot == nil, startedAt != nil {
-            let empty: [String:Any] = ["value":NSNull(),"note":"暂不可用","updatedAt":NSNull()]
-            snapshot = ["updatedAt":formatter.string(from:Date()),"card":empty,"network":empty,"lighting":empty,"air":empty]
+            let empty: [String: Any] = ["value": NSNull(), "note": "暂不可用", "updatedAt": NSNull()]
+            snapshot = ["updatedAt": formatter.string(from: Date()), "card": empty, "network": empty, "lighting": empty, "air": empty]
         }
         guard var value = snapshot else { return nil }
-        if let startedAt { value["refreshStartedAt"] = formatter.string(from:startedAt) }
+        value["canRefresh"] = canAutoRefresh()
+        if let startedAt { value["refreshStartedAt"] = formatter.string(from: startedAt) }
         if let failedAt, let timestamp = value["updatedAt"] as? String,
-           let updatedAt = formatter.date(from:timestamp), updatedAt <= failedAt { value["refreshFailed"] = true }
-        return try? JSONSerialization.data(withJSONObject:value)
+           let updatedAt = formatter.date(from: timestamp), updatedAt <= failedAt {
+            value["refreshFailed"] = true
+        }
+        return try? JSONSerialization.data(withJSONObject: value)
     }
 }
 

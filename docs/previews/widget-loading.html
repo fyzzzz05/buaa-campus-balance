@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>小组件刷新预览</title>
+  <style>
+    * { box-sizing: border-box; }
+    :root { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; color: #202734; background: #edf1f7; }
+    body { margin: 0; min-height: 100svh; display: grid; place-items: center; padding: 32px 20px; }
+    button, select { font: inherit; }
+    button { -webkit-tap-highlight-color: transparent; }
+    button:focus-visible, select:focus-visible { outline: 2px solid #3564ef; outline-offset: 4px; }
+    main { width: min(100%, 762px); }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 24px; }
+    h1 { margin: 0; font-size: clamp(20px, 4vw, 28px); font-weight: 650; letter-spacing: -.6px; }
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .outcomes { display: flex; padding: 3px; border-radius: 9px; background: #e5e8ee; }
+    .outcomes button { border: 0; background: transparent; color: #4d596d; padding: 5px 9px; border-radius: 6px; cursor: pointer; font-size: 12px; }
+    .outcomes button[aria-pressed="true"] { color: #202734; background: #fff; box-shadow: 0 1px 3px #1e293b12; }
+    select { font-size: 12px; color: #596271; border: 1px solid #dce0e7; border-radius: 8px; background: transparent; padding: 6px; cursor: pointer; }
+    .play-all { border: 0; border-radius: 8px; background: #214ed2; color: #fff; padding: 8px 12px; font-size: 12px; cursor: pointer; }
+    .play-all:disabled { opacity: .6; cursor: default; }
+    .widgets { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+    .sample { margin: 0; display: grid; justify-items: center; gap: 16px; padding: 24px 10px 18px; border-radius: 16px; background: #dfe6f1; }
+    .widgets:has(.dark) .sample { background: #303b50; color: #f2f6ff; }
+    figcaption { font-size: 13px; font-weight: 600; }
+    footer { display: flex; gap: 14px; flex-wrap: wrap; margin-top: 22px; align-items: baseline; font-size: 12px; color: #4d596d; }
+    footer a { color: #244bb9; text-underline-offset: 3px; }
+    .widget { --ink: #18212f; --muted: #6a7587; --surface: #fff; --inactive: #18212f0f; --accent: #2f5bea; --on-accent: #fff; --warning: #c2602d;
+      width: 170px; height: 170px; flex: 0 0 170px; padding: 14px; border-radius: 22px;
+      background: var(--surface); color: var(--ink); display: flex; flex-direction: column;
+      box-shadow: 0 8px 24px #15223b08, 0 1px 2px #15223b08; }
+    .widget.dark { --ink: #eaeff7; --muted: #97a3b8; --surface: #1e2432; --inactive: rgba(234, 239, 247, .07); --accent: #4c7bff; --on-accent: #111722; --warning: #f0a070; }
+    .widget-top { display: flex; align-items: center; justify-content: space-between; gap: 2px; height: 16px; flex: 0 0 16px; }
+    .metric-title { margin: 0; font-size: 12px; font-weight: 500; color: var(--muted); white-space: nowrap; }
+    .refresh { position: relative; width: 24px; height: 24px; flex: 0 0 24px; display: grid; place-items: center;
+      border: 0; padding: 0; margin-right: -4px; background: transparent; color: var(--muted); border-radius: 7px; cursor: pointer; }
+    .refresh:not([aria-disabled]):hover { background: var(--inactive); color: var(--ink); }
+    .refresh[aria-disabled] { cursor: default; }
+    .refresh > * { grid-area: 1 / 1; }
+    .refresh > svg { width: 14px; height: 14px; }
+    .refresh .loader, .refresh .check { display: none; }
+    .refresh.is-loading .refresh-icon, .refresh.is-done .refresh-icon { display: none; }
+    .refresh.is-loading .loader, .refresh.is-done .check { display: grid; color: var(--accent); }
+    .refresh.is-done .check { animation: confirm 240ms ease-out both; }
+    .refresh.has-error { color: var(--warning); }
+    .tailspin .loader {
+      width: 13px; height: 13px; border-radius: 50%;
+      background: conic-gradient(transparent 80deg, currentColor);
+      mask-image: radial-gradient(farthest-side, transparent calc(100% - 1.7px), #000 calc(100% - 1.2px));
+      animation: turn .9s linear infinite;
+    }
+    .dot-pulse .loader { grid-auto-flow: column; align-items: center; gap: 2px; }
+    .dot-pulse .loader span, .shine .loader { width: 4px; height: 4px; border-radius: 50%; background: currentColor; }
+    .dot-pulse .loader span { animation: pulse 1.3s ease-in-out infinite; }
+    .dot-pulse .loader span:first-child { animation-delay: -.49s; }
+    .dot-pulse .loader span:nth-child(2) { animation-delay: -.33s; }
+    .dot-pulse .loader span:nth-child(3) { animation-delay: -.16s; }
+    .shine .balance { position: relative; overflow: hidden; align-self: flex-start; }
+    .shine.is-loading .balance::after {
+      content: ""; position: absolute; inset: 0; pointer-events: none;
+      background: linear-gradient(105deg, transparent 28%, color-mix(in srgb, var(--accent) 23%, transparent) 50%, transparent 72%);
+      animation: sweep 850ms cubic-bezier(.4, 0, .2, 1) both;
+    }
+    .balance { display: flex; align-items: baseline; gap: 4px; margin-top: 6px; white-space: nowrap; }
+    .value { display: inline-flex; font-size: 38px; line-height: 1.2; font-weight: 700; letter-spacing: -1.4px; font-variant-numeric: tabular-nums; }
+    .digit { display: inline-grid; overflow: hidden; }
+    .digit > span { grid-area: 1 / 1; }
+    .unit { font-size: 14px; font-weight: 500; color: var(--muted); }
+    .note { margin: 8px 0 0; color: var(--muted); font-size: 11px; line-height: 15px; height: 30px; }
+    .widget.is-warning .value, .widget.is-warning .note, .widget.has-error .note { color: var(--warning); }
+    .tabs { display: flex; align-items: center; justify-content: space-between; margin-top: auto; }
+    .tab { width: 30px; height: 30px; display: grid; place-items: center; border: 0; border-radius: 50%; padding: 0;
+      color: var(--muted); background: var(--inactive); cursor: pointer; transition: background-color 140ms, color 140ms; }
+    .tab svg { width: 14px; height: 14px; }
+    .tab[aria-selected="true"] { background: var(--accent); color: var(--on-accent); }
+    .tab:not([aria-selected="true"]):hover { color: var(--ink); }
+    .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+    @keyframes pulse { 0%, 100% { opacity: .35; transform: scale(.55); } 50% { opacity: 1; transform: scale(1); } }
+    @keyframes sweep { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
+    @keyframes turn { to { transform: rotate(360deg); } }
+    @keyframes confirm { from { opacity: 0; transform: scale(.72); } }
+    @media (max-width: 730px) { header { flex-direction: column; align-items: flex-start; gap: 14px; } }
+    @media (max-width: 620px) { .widgets { grid-template-columns: repeat(auto-fit, minmax(min(100%, 186px), 1fr)); } }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation: none !important; transition: none !important; }
+      .shine.is-loading .balance::after { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <svg width="0" height="0" aria-hidden="true" style="position:absolute;overflow:hidden">
+    <defs>
+      <symbol id="card" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M3 10h18M7 15h3"/></symbol>
+      <symbol id="network" viewBox="0 0 24 24"><path d="M2 8.8a16 16 0 0 1 20 0M5 12a11 11 0 0 1 14 0M8.5 15.5a5.5 5.5 0 0 1 7 0"/><circle cx="12" cy="19" r="1" fill="currentColor" stroke="none"/></symbol>
+      <symbol id="lighting" viewBox="0 0 24 24"><path d="M9 18h6M9.5 21h5M8.5 15.5a7 7 0 1 1 7 0c-.8.6-1 1.3-1 2.5h-5c0-1.2-.2-1.9-1-2.5Z"/></symbol>
+      <symbol id="air" viewBox="0 0 24 24"><path d="M12 2v20M3.3 7l17.4 10M3.3 17 20.7 7M9 3l3 3 3-3M9 21l3-3 3 3M3 10l4-1-1-4M21 14l-4 1 1 4M6 19l1-4-4-1M18 5l-1 4 4 1"/></symbol>
+    </defs>
+  </svg>
+  <main>
+    <header>
+      <h1>刷新动效预览</h1>
+      <div class="controls">
+        <div class="outcomes" role="group" aria-label="模拟刷新结果">
+          <button type="button" data-outcome="success" aria-pressed="true">成功</button>
+          <button type="button" data-outcome="error" aria-pressed="false">失败</button>
+        </div>
+        <select id="duration" aria-label="模拟请求时长">
+          <option value="1000">1 秒</option><option value="3000" selected>3 秒</option><option value="8000">8 秒</option>
+        </select>
+        <select id="theme" aria-label="小组件主题">
+          <option value="light">浅色</option><option value="dark">深色</option>
+        </select>
+        <button type="button" id="play-all" class="play-all">一起刷新</button>
+      </div>
+    </header>
+    <div class="widgets" id="widgets"></div>
+    <footer>
+      <span>原库示例</span>
+      <a href="https://animate-ui.com/docs/primitives/animate-ui/icon-button">按压回弹</a>
+      <a href="https://uiball.com/ldrs/#the-loaders">等待指示器</a>
+      <a href="https://animate-ui.com/docs/primitives/animate-ui/shine">扫光</a>
+      <a href="https://number-flow.barvian.me/examples#motion-for-react">数字过渡</a>
+    </footer>
+    <p class="sr-only" id="status" role="status" aria-live="polite"></p>
+  </main>
+  <script>
+    'use strict';
+    const metrics = [
+      { id: 'card', title: '校园卡余额', value: 60.57, unit: '元', note: '当前余额' },
+      { id: 'network', title: '校园网流量余额', value: 45.36, unit: 'GB', note: '本期已用 62.14 GB' },
+      { id: 'lighting', title: '照明电费余额', value: 48.5, unit: '元', note: '截至 2026-10-30' },
+      { id: 'air', title: '空调电费余额', value: 8.64, unit: '元', note: '余额偏低' }
+    ];
+    let outcome = 'success';
+    const stroke = 'fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"';
+    const announce = message => { document.getElementById('status').textContent = message; };
+    const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+
+    function renderValue(element, next, previous) {
+      element.textContent = next;
+      if (reduceMotion.matches || !previous || next === previous || next.length !== previous.length) return;
+
+      const direction = Number(next) < Number(previous) ? 1 : -1;
+      const timing = { duration: 340, easing: 'cubic-bezier(.22, 1, .36, 1)' };
+      element.replaceChildren(...Array.from(next, (character, index) => {
+        const slot = document.createElement('span');
+        slot.textContent = character;
+        if (character === previous[index]) return slot;
+
+        slot.className = 'digit';
+        const outgoing = document.createElement('span');
+        const incoming = document.createElement('span');
+        outgoing.textContent = previous[index];
+        incoming.textContent = character;
+        slot.replaceChildren(outgoing, incoming);
+        outgoing.animate([{ transform: 'translateY(0)' }, { transform: `translateY(${direction * 100}%)` }], { ...timing, fill: 'forwards' })
+          .addEventListener('finish', () => outgoing.remove(), { once: true });
+        incoming.animate([{ transform: `translateY(${-direction * 100}%)` }, { transform: 'translateY(0)' }], timing);
+        return slot;
+      }));
+    }
+
+    document.querySelectorAll('[data-outcome]').forEach(button => {
+      button.addEventListener('click', () => {
+        outcome = button.dataset.outcome;
+        document.querySelectorAll('[data-outcome]').forEach(item => item.setAttribute('aria-pressed', String(item === button)));
+      });
+    });
+
+    const variants = [
+      {
+        id: 'tailspin', label: '弧线旋转',
+        loader: '<span class="loader" aria-hidden="true"></span>'
+      },
+      {
+        id: 'dot-pulse', label: '圆点波动',
+        loader: '<span class="loader" aria-hidden="true"><span></span><span></span><span></span></span>'
+      },
+      {
+        id: 'shine', label: '余额扫光',
+        loader: '<span class="loader" aria-hidden="true"></span>'
+      }
+    ];
+    const widgets = document.getElementById('widgets');
+    const playAll = document.getElementById('play-all');
+    const theme = document.getElementById('theme');
+    playAll.addEventListener('click', () => widgets.querySelectorAll('.refresh').forEach(button => button.click()));
+    theme.addEventListener('change', () => {
+      widgets.querySelectorAll('.widget').forEach(widget => widget.classList.toggle('dark', theme.value === 'dark'));
+    });
+
+    for (const variant of variants) {
+      const sample = document.createElement('figure');
+      sample.className = 'sample';
+      const caption = document.createElement('figcaption');
+      caption.id = variant.id;
+      caption.textContent = variant.label;
+      const widget = document.createElement('article');
+      widget.className = 'widget ' + variant.id;
+      widget.setAttribute('aria-labelledby', caption.id);
+      widget.innerHTML = `
+        <div class="widget-top">
+          <h2 class="metric-title"></h2>
+          <button type="button" class="refresh" aria-label="刷新余额" title="刷新余额" aria-busy="false">
+            <svg class="refresh-icon" viewBox="0 0 24 24" ${stroke} aria-hidden="true"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+            ${variant.loader}
+            <svg class="check" viewBox="0 0 24 24" ${stroke} aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>
+          </button>
+        </div>
+        <div class="balance"><span class="sr-only spoken-value"></span><span class="value" aria-hidden="true"></span><span class="unit"></span></div>
+        <p class="note"></p>
+        <div class="tabs" role="tablist" aria-label="余额类别">
+          ${metrics.map(metric => `<button type="button" class="tab" role="tab" data-metric="${metric.id}" aria-label="${metric.title}" aria-selected="false" tabindex="-1"><svg ${stroke} aria-hidden="true"><use href="#${metric.id}"/></svg></button>`).join('')}
+        </div>`;
+      sample.append(widget, caption);
+      widgets.append(sample);
+      const refresh = widget.querySelector('.refresh');
+      const value = widget.querySelector('.value');
+      const spokenValue = widget.querySelector('.spoken-value');
+      let selected = 'lighting', busy = false, failed = false, completed = 0, checkTimer;
+
+      function render(animateValue = false) {
+        const metric = metrics.find(item => item.id === selected);
+        widget.querySelector('.metric-title').textContent = metric.title;
+        const precision = metric.id === 'network' ? 1 : 2;
+        const next = (metric.value - (completed % 20) * .1).toFixed(precision);
+        if (next !== spokenValue.textContent) {
+          renderValue(value, next, animateValue ? spokenValue.textContent : null);
+          spokenValue.textContent = next;
+        }
+        widget.querySelector('.unit').textContent = metric.unit;
+        widget.querySelector('.note').textContent = failed ? '刷新失败，点击重试' : metric.note;
+        widget.classList.toggle('is-warning', metric.id === 'air');
+        widget.classList.toggle('has-error', failed);
+        widget.querySelectorAll('.tab').forEach(tab => {
+          tab.setAttribute('aria-selected', String(tab.dataset.metric === selected));
+          tab.tabIndex = tab.dataset.metric === selected ? 0 : -1;
+        });
+      }
+
+      widget.querySelectorAll('.tab').forEach((tab, index) => {
+        tab.addEventListener('click', () => { selected = tab.dataset.metric; render(); });
+        tab.addEventListener('keydown', event => {
+          const keys = ['ArrowLeft', 'ArrowRight', 'Home', 'End'];
+          if (!keys.includes(event.key)) return;
+          event.preventDefault();
+          const next = event.key === 'Home' ? 0 : event.key === 'End' ? 3 : (index + (event.key === 'ArrowRight' ? 1 : -1) + 4) % 4;
+          const target = widget.querySelectorAll('.tab')[next];
+          target.click(); target.focus();
+        });
+      });
+
+      refresh.addEventListener('click', () => {
+        if (busy) return;
+        busy = true; failed = false;
+        const result = outcome;
+        const duration = Number(document.getElementById('duration').value);
+        clearTimeout(checkTimer);
+        refresh.classList.remove('is-done', 'has-error');
+        if (!reduceMotion.matches) {
+          refresh.animate([{ transform: 'scale(.86)' }, { transform: 'scale(1.07)', offset: .55 }, { transform: 'scale(1)' }],
+            { duration: 240, easing: 'cubic-bezier(.2, .75, .35, 1)' });
+        }
+        widget.classList.add('is-loading');
+        refresh.classList.add('is-loading');
+        refresh.setAttribute('aria-disabled', 'true');
+        refresh.setAttribute('aria-busy', 'true');
+        playAll.disabled = true;
+        refresh.setAttribute('aria-label', '正在刷新余额');
+        refresh.title = '正在刷新余额';
+        announce('正在刷新余额，仍可切换类别');
+        render();
+        setTimeout(() => {
+          busy = false; failed = result === 'error';
+          widget.classList.remove('is-loading');
+          refresh.classList.remove('is-loading');
+          refresh.removeAttribute('aria-disabled');
+          refresh.setAttribute('aria-busy', 'false');
+          playAll.disabled = Boolean(widgets.querySelector('.refresh[aria-busy="true"]'));
+          refresh.setAttribute('aria-label', failed ? '重试刷新余额' : '刷新余额');
+          refresh.title = failed ? '重试刷新余额' : '刷新余额';
+          refresh.classList.toggle('has-error', failed);
+          if (!failed) {
+            completed += 1;
+            refresh.classList.add('is-done');
+            checkTimer = setTimeout(() => refresh.classList.remove('is-done'), 700);
+          }
+          announce(failed ? '刷新失败，已保留上次余额，可以重试' : '余额已更新');
+          render(!failed);
+        }, duration);
+      });
+      render();
+    }
+  </script>
+</body>
+</html>
